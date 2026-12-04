@@ -1,342 +1,172 @@
 # LinguaStack
 
-Многопользовательская платформа для перевода и чтения книг с использованием
-локальных (Ollama) и облачных языковых моделей.
+Translate whole books with language models and read them side by side with the original.
+Upload an EPUB, PDF, DOCX, HTML, Markdown, TXT file or a zipped documentation repository.
+LinguaStack splits it into segments and translates them in the background with a local model
+(Ollama) or a cloud API, checking every answer. You can review and edit the result, then
+export it as a translated or bilingual book.
 
-Цикл работы: **импорт → структурирование → перевод → проверка → чтение → экспорт.**
+**Status:** all seven stages of the [specification](PROJECT) are implemented. A beta instance
+runs on my own server. There are no tagged releases yet. The interface and the detailed
+operations guide are in Russian; this page is the English overview.
 
-Реализованы этапы 1–7 ТЗ: фундамент (пользователи, сессии, хранилище,
-изоляция данных); импорт EPUB, PDF, DOCX, HTML, Markdown, TXT и
-репозиториев документации (zip, mdBook, MkDocs); перевод через Ollama,
-OpenAI-совместимые API и Anthropic Claude — с очередью, паузой, отменой,
-восстановлением после сбоев, проверкой качества и ручной правкой;
-экспорт в EPUB, Markdown, DOCX, HTML и TXT — только перевод или вместе с
-оригиналом; веб-приложение: библиотека, импорт с оглавлением, настройка
-перевода, монитор задач, читалка оригинала и перевода рядом, экспорт,
-настройки; Telegram-бот: уведомления о главах, завершении и ошибках,
-/status с паузой и продолжением; эксплуатация: ограничение частоты и квоты,
-метрики Prometheus и журнал запросов, админ-панель, смена пароля и почты,
-восстановление доступа, бэкап с проверкой восстановления в CI, публикация
-образа в GHCR.
+## What it does
 
-## Документы
+- **Import** EPUB 2/3, PDF with a text layer, DOCX, HTML, Markdown, TXT, and documentation
+  repositories (mdBook, MkDocs, `SUMMARY.md`). Everything is turned into one canonical document
+  model with stable block IDs.
+- **Translate** with Ollama, any OpenAI-compatible API, or Anthropic Claude. You can pause,
+  resume and cancel, switch the model mid-book, and supply a glossary and a style. A cost
+  estimate is shown before you start.
+- **Check** every translated segment: protected code, links and placeholders must survive
+  unchanged. Failing segments are retried in smaller steps; the rest are flagged for review.
+- **Read** the original and the translation side by side, with search, reading position and
+  per-segment edit history.
+- **Export** to EPUB, DOCX, Markdown, HTML or TXT, as translation only or bilingual.
+- **Get notified** in Telegram when a chapter or the whole book is done.
 
-| Документ | Назначение |
-|---|---|
-| [`PROJECT`](PROJECT) | Техническое задание (v1.1) |
-| [`docs/spec/SPEC-ADDENDUM.md`](docs/spec/SPEC-ADDENDUM.md) | Дополнение: решения, которые ТЗ оставил открытыми |
-| [`docs/superpowers/plans/`](docs/superpowers/plans/) | План реализации по задачам и отклонения от него |
+## Engineering highlights
 
-## Устройство
+- **A job queue on PostgreSQL alone, with leases.** Workers claim tasks with
+  `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED)`, keep them alive with a heartbeat, and
+  lose them when they stop. A crashed worker's task is picked up by another worker once its lease
+  expires, and finished segments are never translated or billed twice. The same claim enforces a
+  per-user limit and a rule that the shared local Ollama runs one book at a time. SIGTERM
+  finishes the current batch and returns the task without spending a retry. There is a
+  [write-up of this design](https://github.com/wise-dream/wise-dream/blob/main/notes/linguastack-postgres-job-queue.md).
+  Code: [`queue/repository.go`](backend/internal/queue/repository.go),
+  [`queue/worker.go`](backend/internal/queue/worker.go).
+- **Model output that can be checked by a machine.** Code, links and formulas are replaced with
+  numbered markers before translation, and segments travel in a numbered envelope. Each answer
+  is validated: markers, inline code and links must match exactly. When validation fails, the
+  segment goes down a ladder: retry the batch, then translate the segment alone with its
+  neighbours as context, then keep the code visible but require it byte for byte, and finally
+  mark the segment as failed while the book continues. The masking and envelope code is fuzzed.
+  Code: [`translation/`](backend/internal/translation), [`cdm/masking.go`](backend/internal/cdm/masking.go).
+- **PDF parsing in a sandbox.** PDFium is compiled to WebAssembly and run with wazero. That
+  means no CGO, no file system access, and page, time and memory limits. ZIP imports are
+  limited in entries, total size and compression ratio.
+- **Security defaults.**
+  - Passwords are hashed with argon2id, and users' API keys are stored with AES-256-GCM.
+  - A user-supplied model URL is checked against SSRF at save time and on every connection.
+  - Text goes to an external provider only with explicit consent, which is re-checked before
+    every batch.
+  - Logs redact secrets.
+  - Another user's objects answer 404, and a test walks every protected route to check this.
+- **Operations.** Prometheus metrics, request IDs, and a distroless non-root image. Backup and
+  restore scripts are exercised by a CI job that restores into a throwaway stack and checks the
+  data.
 
-Веб-приложение (`frontend/`, Vue 3 + TypeScript), два процесса из одного
-Go-модуля (`backend/`) и PostgreSQL:
+## Architecture
 
-* **api** (`cmd/api`) — HTTP API, импорт книг, управление переводами; он же
-  раздаёт собранное веб-приложение (`LINGUASTACK_WEB_ROOT`) — один origin,
-  cookie сессии без CORS;
-* **bot** (`cmd/bot`) — Telegram-бот: команды пользователей (long polling,
-  публичный адрес не нужен) и доставка уведомлений, которые пишет worker.
-  Один на развёртывание; без токена выключен;
-* **worker** (`cmd/worker`) — фоновый перевод и сборка файлов экспорта.
-  Задачи раздаются через аренды в PostgreSQL (`FOR UPDATE SKIP LOCKED`),
-  worker-ов может быть несколько; упавший worker теряет аренду, и задачу
-  подхватывает другой.
+```mermaid
+flowchart LR
+    web["Web app<br/>(Vue 3)"] -- "REST + SSE" --> api["api<br/>import, books, translations,<br/>exports, admin"]
+    tg["Telegram"] <-- "long polling" --> bot["bot"]
+    api -- "project + task<br/>in one transaction" --> pg[("PostgreSQL<br/>documents, segments,<br/>3 lease queues")]
+    worker["worker<br/>N goroutines per process"] -- "claim / heartbeat / finish" --> pg
+    bot -- "claims notifications" --> pg
+    worker --> llm["Ollama · OpenAI-compatible · Anthropic"]
+    api --- files[("File storage<br/>originals, images, exports")]
+    worker --- files
+```
 
-Оригиналы книг, ресурсы и файлы экспорта лежат в файловом хранилище
-(`LINGUASTACK_STORAGE_ROOT`; в compose — общий том api и worker), всё
-остальное — в БД.
+`api`, `worker` and `bot` are three commands built from one Go module (`backend/`). The web app
+is served by `api`. The three queues are translation tasks, export jobs and the Telegram
+outbox, and they share the same lease pattern.
 
-### Форматы
+## Quick start
 
-| Импорт | Что извлекается |
-|---|---|
-| EPUB 2/3 | главы по spine, оглавление (nav/NCX), текст, ссылки, картинки |
-| PDF с текстовым слоем | текст, порядок страниц, главы по закладкам или заголовкам, списки, код; колонтитулы убираются; сканы распознаются, но не читаются (OCR — после MVP) |
-| DOCX | заголовки по стилям, абзацы, списки, таблицы, код, картинки, ссылки, сноски |
-| HTML (файл или ZIP «страница полностью») | содержимое `<main>`/`<article>`, главы по заголовкам, картинки из `data:` и архива |
-| Markdown, ZIP-репозиторий | заголовки, списки, таблицы, код, ссылки, порядок глав по SUMMARY.md/mkdocs.yml |
-| TXT | кодировки, абзацы |
+Requirements: Docker with Compose. For local models you also need
+[Ollama](https://ollama.com) on the host.
 
-PDF разбирает PDFium, собранный в WebAssembly (go-pdfium + wazero): без CGO,
-в песочнице без доступа к файловой системе. Первый PDF после запуска api
-компилирует модуль (~3 с), дальше api держит ~300 МБ памяти.
-
-Экспорт — EPUB 3 (проходит epubcheck), Markdown (с картинками — ZIP),
-DOCX, HTML (один файл) и TXT; режим «только перевод» или «оригинал и
-перевод». Непереведённые фрагменты остаются в оригинале, их число видно
-в списке экспортов. Миграции (goose, `backend/migrations`) накатывают оба
-процесса при старте.
-
-## Требования
-
-* Go — язык `1.26`, тулчейн `go1.27.2` (задан в `backend/go.mod`; при
-  `GOTOOLCHAIN=auto` установленный go ≥ 1.21 скачает его сам)
-* Docker и Docker Compose
-* Ollama — для локальных моделей
-* golangci-lint v2, собранный тем же тулчейном:
-  `GOTOOLCHAIN=go1.27.2 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0`
-
-> На машине разработки `/usr/bin/go` — это gccgo 1.16, он не понимает
-> современный `go.mod`. Нужный `go` лежит в `/usr/local/go/bin`, а линтер
-> v2 — в `/root/go/bin`: `export PATH=/root/go/bin:/usr/local/go/bin:$PATH`.
-
-## Запуск для разработки
-
-```bash
-# 1. База данных
-docker compose up -d db
-# Healthcheck проверяет целевую БД, а не только сервер: pg_isready отвечает
-# «готов» ещё во время initdb.
-until [ "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q db)")" = healthy ]; do sleep 1; done
-
-# 2. Настройки: .env читают make run-api / run-worker
+```sh
 cp .env.example .env
 sed -i "s|^LINGUASTACK_SECRET_KEY=.*|LINGUASTACK_SECRET_KEY=$(openssl rand -base64 32)|" .env
-
-# 3. Процессы (в двух терминалах)
-cd backend
-make run-api
-make run-worker
-
-# 4. Веб-приложение с горячей перезагрузкой: http://localhost:5173
-# (Vite проксирует /api на api по :8000)
-cd frontend
-npm ci
-npm run dev
-```
-
-Postgres публикуется на **127.0.0.1:5434** — только на localhost и не на 5432/5433,
-которые на машине разработки заняты другими проектами.
-
-## Тесты
-
-```bash
-cd backend
-make test        # без обращений к сети; нужна только БД из docker compose
-make lint
-
-# Тесты против живой модели (требуют запущенного Ollama с qwen3:8b):
-make test-live
-```
-
-Живой тест Anthropic тратит деньги и включается отдельно:
-`LINGUASTACK_LIVE_ANTHROPIC=1 ANTHROPIC_API_KEY=… go test -run LiveAnthropic ./internal/providers/`.
-
-Веб-приложение:
-
-```bash
-cd frontend
-npm run lint && npm run typecheck && npm test   # юнит- и компонентные тесты
-npm run e2e      # сквозной сценарий в Chromium: нужны go в PATH и БД из docker compose
-```
-
-Сквозной сценарий (`frontend/e2e/run-stack.sh`) собирает приложение, поднимает
-настоящие api и worker на чистой базе `linguastack_e2e` с тестовым провайдером
-`fake` (`LINGUASTACK_E2E_FAKE_PROVIDER=true` — «перевод» вида «RU:» + текст;
-в рабочей системе не включать) и проходит цикл на ширине 1440 и 390 px.
-`SCREENSHOTS=1 npm run e2e` сохраняет снимки экранов в `test-results/screens/`.
-
-CI (`.github/workflows/ci.yml`) запускает линтеры, тесты Go с `-race` против
-PostgreSQL 17, тесты и сборку веб-приложения, сквозной сценарий и сборку
-образа; живые тесты моделей в CI не выполняются.
-
-## Развёртывание
-
-Один образ (`Dockerfile` в корне, distroless, не от root) на все процессы;
-api в нём раздаёт и веб-приложение — после запуска оно открывается по адресу
-api.
-
-```bash
-cp .env.example .env
-# В .env: задать LINGUASTACK_SECRET_KEY и LINGUASTACK_DB_PASSWORD,
-# удалить строку LINGUASTACK_SESSION_COOKIE_SECURE=false.
 docker compose up -d --build
-docker compose ps          # api и db — healthy
+# Open http://127.0.0.1:8000, register, then make yourself an admin:
+docker compose exec api /app/api -set-role you@example.com=admin
 ```
 
-Без сборки на сервере — готовый образ из GitHub Container Registry
-(публикуется по тегу `v*`, workflow `release.yml`):
+`.env.example` keeps session cookies usable over plain HTTP for a local trial. Before exposing
+the app behind a TLS reverse proxy, set `LINGUASTACK_DB_PASSWORD` and remove
+`LINGUASTACK_SESSION_COOKIE_SECURE=false`.
+Production settings are in the [operations guide (Russian)](docs/README.ru.md#развёртывание):
+proxy, Ollama access from containers, scaling workers, Telegram, backups.
 
-```bash
-echo 'LINGUASTACK_IMAGE=ghcr.io/wise-dream/linguastack:1.0.0' >> .env
-docker compose pull && docker compose up -d
+## Development and tests
+
+```sh
+docker compose up -d db                     # PostgreSQL 17 on 127.0.0.1:5434
+cd backend && make test && make lint        # Go tests against the real database
+cd frontend && npm ci && npm run lint && npm run typecheck && npm test
+npm run e2e                                 # Playwright: real api + worker, fake model provider
 ```
 
-Обновление — сменить тег в `.env` и повторить `pull` и `up -d`; миграции
-накатываются при старте.
+The Go module pins its toolchain (`go1.27.2`); any Go ≥ 1.21 downloads it automatically.
+Tests never call paid APIs. A built-in fake provider simulates model behaviour, including
+dropped markers, refusals, rate limits and timeouts. Live model tests are opt-in.
 
-* api слушает **127.0.0.1:8000** (`LINGUASTACK_PUBLISH_PORT`). Наружу — только
-  через обратный прокси с TLS (Caddy, nginx): cookie сессии по умолчанию
-  передаётся лишь по HTTPS. Прокси должен не буферизовать
-  `GET /api/translations/{id}/events` (Server-Sent Events): для nginx —
-  `proxy_buffering off;` и `proxy_read_timeout` больше минуты.
-* **IP клиента за прокси.** Лимиты регистраций и сброса пароля и журнал
-  попыток входа считаются по IP. За обратным прокси и Docker все запросы
-  приходят с адреса моста — задать `LINGUASTACK_TRUSTED_PROXIES` (для
-  compose — `172.16.0.0/12`), а прокси должен передавать
-  `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For
-  $proxy_add_x_forwarded_for;`, Caddy — по умолчанию).
-* Параллельность: процесс worker ведёт `LINGUASTACK_WORKER_CONCURRENCY`
-  задач сразу (по умолчанию 4) — большая книга одного пользователя не держит
-  очередь остальных; ещё больше — `docker compose up -d --scale worker=3`.
-  Сколько задач одного пользователя выполняется одновременно, ограничивает
-  `LINGUASTACK_MAX_TASKS_PER_USER`; Ollama сервера всегда получает одну
-  задачу за раз — она одна на весь процессор.
-* Остановка и обновление безопасны: по SIGTERM worker дописывает начатый
-  батч (не дольше `LINGUASTACK_WORKER_SHUTDOWN_GRACE`, 25 с) и возвращает
-  задачу в очередь без траты попытки; `stop_grace_period` worker-а — 40 с.
-  Обновление: `git pull && docker compose up -d --build`.
-* **Ollama.** Из контейнера `127.0.0.1` хоста не виден. Ollama на хосте должен
-  слушать адрес моста Docker (`OLLAMA_HOST=0.0.0.0`, порт 11434 закрыт
-  файрволом снаружи) — тогда подойдёт адрес по умолчанию
-  `http://host.docker.internal:11434`; иначе задать
-  `LINGUASTACK_DOCKER_OLLAMA_BASE_URL`.
-* **Модель на CPU.** Без видеокарты модель класса 8B выдаёт единицы токенов в
-  секунду, батч по умолчанию (6000 символов) идёт больше десяти минут. Это
-  работает — тайм-аут Ollama считается по тишине в потоке, а не по всему
-  ответу, — но прогресс виден редко, пауза и отмена срабатывают только на
-  границе батча, а при перезапуске теряется больше. Удобнее
-  `LINGUASTACK_MAX_BATCH_CHARS=1500`.
-* Адрес Ollama общий для сервера, пользователи его не задают. По умолчанию
-  Ollama сервера доступна только администратору (общий процессор):
-  остальные её не видят и подключают свои сервисы с ключом API;
-  `LINGUASTACK_OLLAMA_ADMIN_ONLY=false` открывает её всем. Адрес
-  OpenAI-совместимого API задаёт пользователь, поэтому частные адреса
-  (внутренняя сеть, metadata облака) запрещены — локальный vLLM или LM Studio
-  разрешаются явно: `LINGUASTACK_ALLOW_PRIVATE_PROVIDER_URLS=true`.
+Results from an audit run at commit `722f5d2` on 2026-12-10:
 
-### Telegram-бот
-
-1. В Telegram у [@BotFather](https://t.me/BotFather): `/newbot` — получить
-   токен и имя бота.
-2. В `.env`: `LINGUASTACK_TELEGRAM_BOT_TOKEN=<токен>`,
-   `LINGUASTACK_TELEGRAM_BOT_USERNAME=<имя без @>`,
-   `LINGUASTACK_PUBLIC_URL=https://<адрес сайта>` (для ссылок в сообщениях).
-3. `docker compose up -d` — сервис `bot` проверит токен (`docker compose
-   logs bot`: «бот запущен») и задаст меню команд.
-
-Пользователь привязывает Telegram в «Настройках» сайта: одноразовая ссылка
-на бота действует 15 минут. Бот отвечает только в личном чате; сообщает,
-что глава готова (не чаще раза в 5 минут на перевод — главы склеиваются),
-что книга переведена и что перевод остановился из-за ошибки; `/status`
-показывает ход переводов с кнопками «Приостановить» и «Продолжить»,
-`/unlink` отвязывает. Токен бота — только в `.env`, в логи не попадает.
-
-### Администрирование и наблюдение
-
-* **Первый администратор** — после регистрации:
-  `docker compose exec api /app/api -set-role admin@example.com=admin`.
-  Раздел «Администрирование» в веб-приложении: обзор (переводы, задачи,
-  экспорт, уведомления, расход внешних моделей, доступность Ollama),
-  пользователи — отключение (сессии гаснут, переводы встают на паузу),
-  роль, квоты, ссылка сброса пароля. Книг и текстов администратор не видит.
-* **Метрики** — `GET /metrics` с `Authorization: Bearer` и
-  `LINGUASTACK_METRICS_TOKEN`: запросы и длительность по шаблону маршрута,
-  проекты, задачи, экспорты и уведомления по статусу, стоимость и токены
-  провайдеров. Worker отдаёт счётчики батчей на
-  `LINGUASTACK_WORKER_METRICS_ADDR` (`:9101`) с тем же токеном.
-* **Журнал** — строка на запрос: метод, шаблон маршрута, статус,
-  длительность, пользователь, `X-Request-ID` (входящий от прокси или новый,
-  возвращается в ответе). Строка запроса, cookie и тела не пишутся.
-* **Почта** для ссылок сброса пароля — `LINGUASTACK_SMTP_*` (STARTTLS
-  обязателен по умолчанию) и `LINGUASTACK_PUBLIC_URL`. Без почты ссылка
-  уходит в привязанный Telegram или её выдаёт администратор.
-* **Закрытая регистрация** — `LINGUASTACK_REGISTRATION_ALLOWLIST`: адреса
-  и домены (`anna@example.com, @team.example`), которым можно
-  зарегистрироваться; пусто — регистрация открыта.
-* **Квоты по умолчанию** — `LINGUASTACK_STORAGE_QUOTA_BYTES` (2 ГиБ
-  оригиналов книг), `LINGUASTACK_MAX_PROJECTS_PER_USER`,
-  `LINGUASTACK_MAX_TASKS_PER_USER`; свою квоту пользователю задаёт
-  администратор.
-
-### Резервное копирование
-
-Состояние — это три вещи: **БД**, **том `storage`** (оригиналы книг,
-ресурсы, файлы экспорта) и **`LINGUASTACK_SECRET_KEY`** (без него
-сохранённые ключи API провайдеров не расшифровать — храните его отдельно от
-бэкапов).
-
-```bash
-scripts/backup.sh /srv/backups          # db.dump + storage.tar.gz, последние 14 (KEEP)
-scripts/restore.sh /srv/backups/linguastack-20261020T030000Z
-```
-
-`backup.sh` работает на запущенном стеке и проверяет, что дамп читается
-(`pg_restore --list`). Ежедневно — cron:
-`0 3 * * * cd /srv/linguastack && scripts/backup.sh /srv/backups`; копии
-стоит увозить с сервера. `restore.sh` спрашивает подтверждение (`--yes` —
-без вопроса), останавливает api, worker и bot, пересоздаёт базу из дампа,
-заменяет содержимое тома и запускает стек.
-
-`scripts/backup-drill.sh` — «учебная тревога» (задание `backup-drill` в
-CI): отдельный проект compose `lsdrill` на портах 55434/58000 наполняется
-через API, бэкапится, тома стираются, копия восстанавливается и
-проверяется — вход, книга с картинкой, позиция чтения, перевод и экспорт.
-Рабочий стек и чужие контейнеры она не трогает и убирает за собой.
-
-После перезагрузки сервера стек поднимается сам: у сервисов
-`restart: unless-stopped`, служба Docker должна быть включена
-(`systemctl enable docker`).
-
-## HTTP API
-
-Все маршруты, кроме health и входа, требуют cookie сессии. Чужие объекты
-отвечают 404, а не 403 — их существование не раскрывается.
-
-| Маршрут | Назначение |
+| Suite | Result |
 |---|---|
-| `POST /api/auth/register`, `/login`, `/logout`, `GET /api/me` | Учётная запись и сессия |
-| `POST /api/books` (multipart, поле `file`) | Импорт EPUB, PDF, DOCX, HTML, MD, TXT, zip-репозитория документации |
-| `GET /api/books`, `GET/DELETE /api/books/{id}` | Книги |
-| `GET/PUT /api/books/{id}/toc` | Оглавление; перестановка глав |
-| `GET /api/books/{id}/chapters/{index}` | Блоки одной главы для читалки |
-| `GET /api/books/{id}/assets/{path}` | Картинки книги (только изображения, CSP sandbox) |
-| `GET /api/books/{id}/search?q=&translation_id=` | Поиск по книге и её переводу |
-| `GET/PUT /api/books/{id}/position` | Позиция чтения: глава, фрагмент, перевод, режим |
-| `GET /api/translation-options` | Языки, стили и точность для настройки перевода |
-| `GET /api/providers`, `/api/providers/{kind}/models` | Доступные провайдеры и модели |
-| `POST/GET /api/provider-configs`, `GET/PATCH/DELETE /api/provider-configs/{id}` | Свои конфигурации провайдеров (ключ API хранится зашифрованным и не возвращается) |
-| `GET /api/provider-configs/{id}/models`, `/health` | Модели и проверка доступа |
-| `POST /api/books/{id}/translations` | Запуск перевода: языки, модель, стиль, детерминизм, глоссарий |
-| `GET /api/translations?book_id=`, `/api/translations/{id}` | Проекты перевода, прогресс и статистика провайдера (запросы, токены, стоимость) |
-| `POST /api/translations/{id}/pause`, `/resume`, `/cancel` | Управление |
-| `GET /api/translations/{id}/segments?offset=&limit=&chapter=&status=&severity=` | Оригинал и перевод по сегментам с замечаниями проверки; `status=failed`, `severity=warning` — найти проблемные |
-| `GET /api/translations/{id}/events` | Прогресс в реальном времени (SSE) |
-| `PATCH /api/segments/{id}`, `POST /api/segments/{id}/retry`, `GET /api/segments/{id}/revisions` | Ручная правка, повтор, история версий |
-| `POST /api/books/{id}/exports` (`translation_id`, `format`, `mode`) | Экспорт перевода: `epub`, `markdown`, `docx`, `html`, `txt`; `translation` или `bilingual` |
-| `GET /api/books/{id}/exports`, `GET/DELETE /api/exports/{id}` | История экспортов книги, состояние, удаление |
-| `GET /api/exports/{id}/file` | Скачивание готового файла (вложение «Название (язык).ext») |
-| `GET/PATCH/DELETE /api/telegram` | Привязка Telegram своего аккаунта: состояние, виды уведомлений, отвязка |
-| `POST /api/telegram/link` | Одноразовая ссылка `t.me/<бот>?start=<код>` на 15 минут |
-| `POST /api/me/password`, `PATCH /api/me` | Смена пароля (остальные сессии гаснут) и почты — с текущим паролем |
-| `POST /api/auth/password-reset`, `/password-reset/confirm` | Ссылка сброса пароля на почту или в Telegram (ответ 202 на любой адрес); новый пароль по коду |
-| `GET /api/admin/overview`, `GET /api/admin/users?q=` | Администратору: счётчики системы и Ollama сервера; пользователи с объёмом и квотами (без содержимого книг) |
-| `PATCH /api/admin/users/{id}`, `POST /api/admin/users/{id}/password-reset` | Активность, роль, квоты (`null` — по умолчанию); ссылка сброса для передачи вручную |
-| `GET /metrics` | Prometheus, только с `Authorization: Bearer <LINGUASTACK_METRICS_TOKEN>` |
+| Go, `go test -race ./...` against PostgreSQL 17 | 843 passed, 5 opt-in live tests skipped, 0 data races |
+| Go statement coverage | 80.7 % (queue 82 %, translation 93 %, importers 92 %) |
+| Frontend unit tests (Vitest) | 219 passed |
+| End-to-end (Playwright, 9 scenarios × desktop and 390 px) | 18 passed |
+| `golangci-lint` | 0 issues |
 
-Сверх лимита частоты — 429 с `Retry-After`. Админские маршруты для
-остальных — 404.
+[CI](.github/workflows/ci.yml) runs the same suites on every push. It also builds the image and
+runs the backup-and-restore drill.
 
-Пример полного цикла с локальной моделью:
+### Measured: recovery after a worker is killed
 
-```bash
-C="curl -s -b cj -c cj"
-AUTH='{"email":"me@example.com","password":"correct horse battery"}'
-$C -XPOST localhost:8000/api/auth/register -H 'content-type: application/json' -d "$AUTH"
-$C -XPOST localhost:8000/api/auth/login -H 'content-type: application/json' -d "$AUTH"
-BOOK=$($C -F file=@book.epub localhost:8000/api/books | jq -r .id)
-CFG=$($C -XPOST localhost:8000/api/provider-configs -H 'content-type: application/json' \
-   -d '{"provider_id":"ollama","name":"Локальный Ollama"}' | jq -r .id)
-P=$($C -XPOST localhost:8000/api/books/$BOOK/translations -H 'content-type: application/json' \
-   -d "{\"target_lang\":\"ru\",\"provider_config_id\":\"$CFG\",\"model_id\":\"qwen3:8b\",\"style\":\"literary\"}" | jq -r .id)
-$C -N localhost:8000/api/translations/$P/events          # прогресс
-$C "localhost:8000/api/translations/$P/segments?limit=20" # результат
-E=$($C -XPOST localhost:8000/api/books/$BOOK/exports -H 'content-type: application/json' \
-   -d "{\"translation_id\":\"$P\",\"format\":\"epub\",\"mode\":\"bilingual\"}" | jq -r .id)
-$C localhost:8000/api/exports/$E                          # status: completed
-$C -OJ localhost:8000/api/exports/$E/file                 # файл с именем из Content-Disposition
-```
+With the default lease of 2 minutes, a worker was killed with `kill -9` in the middle of a book
+of 401 segments. A second worker took the task over **105–114 s later**. That is the lease time
+that was left plus at most 1.2 s. The book finished 401/401, and each segment was saved exactly
+once. This was 2 runs on a shared 12-thread Xeon E-2276G, using the built-in fake provider.
+That is a check of the mechanism, not a performance benchmark.
 
-Облачный провайдер получает текст книги, поэтому конфигурацию с ним нужно
-явно разрешить (`"allow_external": true`) — иначе перевод не запустится.
+## Limitations
+
+- **The UI and the detailed docs are in Russian.**
+- **No releases yet.** `release.yml` publishes an image to GHCR on a `v*` tag, but no tag exists,
+  so build the image locally.
+- **Crash recovery waits for the lease** (2 minutes by default). Pause, cancel and model changes
+  take effect between batches, which can take minutes on a CPU-only model.
+- **No limit on crash loops.** A task that crashes its worker every time is reclaimed
+  indefinitely: the attempt limit is only enforced when a worker reports a failure.
+- **Usage can be counted twice in one rare case.** A worker that lost its lease can still save
+  the batch it was working on. The text stays correct (the first write wins), but token and
+  cost counters can count that batch twice.
+- **Cost in USD** is computed for Anthropic only; other providers report tokens.
+- **Provider rate limits** are handled reactively, by backing off on 429 and `Retry-After`.
+- **Not checked:** that the output is in the target language, and that the glossary was
+  followed.
+- **One PostgreSQL instance.** Claims are serialised by an advisory lock. That is fine at this
+  scale, but it has not been load-tested with many workers.
+
+## Documentation
+
+These documents are in Russian:
+
+- [`docs/README.ru.md`](docs/README.ru.md): the full guide. It covers setup, deployment,
+  Telegram, administration, metrics, backups and the HTTP API.
+- [`PROJECT`](PROJECT): the specification.
+- [`docs/spec/SPEC-ADDENDUM.md`](docs/spec/SPEC-ADDENDUM.md): decisions made during
+  implementation, each dated.
+- [`docs/superpowers/plans/`](docs/superpowers/plans/): the implementation plans, including
+  deviations from them.
+
+## How it was built
+
+LinguaStack was built with an AI coding agent (Claude Code). The agent worked from the
+specification and the dated task plans in this repository. Decisions made along the way,
+including bugs found in smoke runs and how they were fixed, are recorded with dates in the
+[spec addendum](docs/spec/SPEC-ADDENDUM.md). The agent's working rules are in
+[`CLAUDE.md`](CLAUDE.md).
+
+## License
+
+No license has been chosen yet.
