@@ -123,10 +123,13 @@ runs the backup-and-restore drill.
 ### Measured: recovery after a worker is killed
 
 With the default lease of 2 minutes, a worker was killed with `kill -9` in the middle of a book
-of 401 segments. A second worker took the task over **105–114 s later**. That is the lease time
-that was left plus at most 1.2 s. The book finished 401/401, and each segment was saved exactly
-once. This was 2 runs on a shared 12-thread Xeon E-2276G, using the built-in fake provider.
-That is a check of the mechanism, not a performance benchmark.
+of 401 segments. A second worker took the task over **105–116 s later**. That is the lease time
+that was left plus at most 1.2 s. In each run the book finished 401/401, and every segment was
+saved exactly once. This was 3 runs on a shared 12-thread Xeon E-2276G (2026-12-10, commits
+`722f5d2` and `83ea0e5`), using the built-in fake provider. It checks the mechanism; it is not
+a performance benchmark. To reproduce:
+[`scripts/bench-recovery.sh crash`](scripts/bench-recovery.sh). The same script also measures
+graceful handoff (`term`) and queue overhead (`throughput`).
 
 ## Limitations
 
