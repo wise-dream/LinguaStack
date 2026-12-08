@@ -302,6 +302,34 @@ func TestUnavailableProviderFailsTaskAfterAttempts(t *testing.T) {
 	require.Equal(t, e.cfg.MaxSegmentAttempts, task.Attempts)
 }
 
+func TestTaskThatCrashesWorkerEveryTimeFailsAfterAttempts(t *testing.T) {
+	// Дополнение §7: задача, которая роняет worker до первого сохранённого
+	// батча, не перезахватывается бесконечно. После max_attempts падений
+	// подряд проект падает с причиной и уведомлением.
+	e := newWorkerEnv(t)
+	project := e.projectFromMarkdown(paragraphs(3))
+	e.bindTelegram(project)
+	doomed := queue.NewWorker("doomed", e.db, func(context.Context, *models.TranslationProject) (providers.Provider, error) {
+		panic("kill -9")
+	}, e.cfg)
+	for range e.cfg.MaxSegmentAttempts {
+		func() {
+			defer func() { require.NotNil(t, recover()) }()
+			_, _ = doomed.RunOnce(t.Context())
+		}()
+		require.NoError(t, e.db.Model(&models.TranslationTask{}).Where("project_id = ?", project.ID).
+			Update("locked_until", time.Now().Add(-time.Second)).Error)
+	}
+
+	e.runUntilIdle(e.worker("survivor"))
+
+	failed := e.reload(project)
+	require.Equal(t, models.ProjectFailed, failed.Status)
+	require.Contains(t, failed.LastError, "попытки исчерпаны")
+	require.Zero(t, e.fake.TranslatedCount(), "снятая задача не переводится")
+	require.Equal(t, []string{"failed"}, e.notifications(project))
+}
+
 // flakyProvider падает на каждом чётном вызове — сбои перемежаются
 // успешными батчами.
 type flakyProvider struct {

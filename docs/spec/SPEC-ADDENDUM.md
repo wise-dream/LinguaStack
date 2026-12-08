@@ -376,7 +376,8 @@ UPDATE translation_tasks
  WHERE id = (
    SELECT t.id FROM translation_tasks t
     WHERE ((t.status = 'pending' AND t.available_at <= now())
-        OR (t.status = 'running' AND t.locked_until < now()))
+        OR (t.status = 'running' AND t.locked_until < now()
+            AND t.attempts < t.max_attempts))
       AND (SELECT count(*) FROM translation_tasks r
             WHERE r.owner_id = t.owner_id AND r.status = 'running'
               AND r.locked_until > now() AND r.id <> t.id)
@@ -395,6 +396,15 @@ RETURNING *;
 батча): записанный батч сбрасывает счётчик до текущего захвата
 (`MarkProgress`). Переводящаяся книга не падает из-за редких сбоев за часы
 работы, застрявшая на одном месте — падает после `max_attempts`.
+
+Исправлено 2026-12-13 (найдено аудитом): захват не сравнивал `attempts` с
+`max_attempts` — лимит проверял только `Fail`, а упавший worker его не
+вызывает, и задача, ронявшая worker, перезахватывалась бесконечно. Теперь
+задача с истёкшей арендой и исчерпанными попытками не захватывается; перед
+каждым захватом worker вызывает `FailExhausted`: задача и проект переходят в
+`failed` одним запросом (проект на паузе или отменённый не трогается),
+владельцу ставится уведомление об ошибке (§17). Задания экспорта счётчика
+попыток не имеют — для них ограничение осталось.
 
 Параллельность (2026-10-22): процесс worker ведёт
 `LINGUASTACK_WORKER_CONCURRENCY` задач сразу (по умолчанию 4) — иначе

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/vnovels/linguastack/internal/db/models"
@@ -22,7 +23,9 @@ var ErrLeaseLost = errors.New("аренда задачи потеряна")
 const maxLastError = 4000
 
 // claimSQL — дополнение §7. Берётся либо ожидающая задача, срок которой
-// наступил, либо выполняющаяся с истёкшей арендой — её worker упал.
+// наступил, либо выполняющаяся с истёкшей арендой — её worker упал. Захват
+// упавшей задачи тоже тратит попытку; когда попытки кончились, задачу не
+// захватывают, а снимает FailExhausted.
 // FOR UPDATE SKIP LOCKED: несколько worker-ов не берут одну задачу.
 // Подзапрос count — честность: пользователь не занимает больше
 // maxPerUser worker-ов (или своей квоты из users, дополнение §18); задачи
@@ -35,7 +38,7 @@ UPDATE translation_tasks
  WHERE id = (
    SELECT t.id FROM translation_tasks t
     WHERE ((t.status = 'pending' AND t.available_at <= now())
-        OR (t.status = 'running' AND t.locked_until < now()))
+        OR (t.status = 'running' AND t.locked_until < now() AND t.attempts < t.max_attempts))
       AND (SELECT count(*) FROM translation_tasks r
             WHERE r.owner_id = t.owner_id AND r.status = 'running'
               AND r.locked_until > now() AND r.id <> t.id)
@@ -101,6 +104,38 @@ func ClaimNext(ctx context.Context, db *gorm.DB, workerID string, lease time.Dur
 		return nil, nil
 	}
 	return &task, nil
+}
+
+// failExhaustedSQL — задача, worker которой max_attempts раз подряд падал
+// или терял аренду, не сохранив ни одного батча (MarkProgress сбрасывает
+// счётчик), снимается вместе с проектом в одном запросе: проект не
+// остаётся «выполняющимся» без задачи. Проект на паузе или отменённый не
+// трогается.
+const failExhaustedSQL = `
+WITH exhausted AS (
+  UPDATE translation_tasks
+     SET status = 'failed', finished_at = now(), locked_by = NULL, locked_until = NULL,
+         last_error = format('попытки исчерпаны (%s из %s): worker раз за разом падал или терял аренду, не сохранив ни одного батча',
+                             attempts, max_attempts)
+   WHERE id IN (SELECT id FROM translation_tasks
+                 WHERE status = 'running' AND locked_until < now() AND attempts >= max_attempts
+                 FOR UPDATE SKIP LOCKED)
+  RETURNING project_id, last_error)
+UPDATE translation_projects p
+   SET status = 'failed', last_error = e.last_error, finished_at = now(), updated_at = now()
+  FROM exhausted e
+ WHERE p.id = e.project_id AND p.status IN ('queued', 'running')
+RETURNING p.id`
+
+// FailExhausted снимает задачи с истёкшей арендой и исчерпанными попытками
+// (дополнение §7: задача, которая каждый раз роняет worker, не крутится
+// бесконечно). Возвращает проекты, переведённые в failed.
+func FailExhausted(ctx context.Context, db *gorm.DB) ([]uuid.UUID, error) {
+	var projects []uuid.UUID
+	if err := db.WithContext(ctx).Raw(failExhaustedSQL).Scan(&projects).Error; err != nil {
+		return nil, fmt.Errorf("снятие задач с исчерпанными попытками: %w", err)
+	}
+	return projects, nil
 }
 
 // Heartbeat продлевает аренду, пока задача реально выполняется. false —
