@@ -50,7 +50,10 @@ func TestBotStartsWithoutLeakingToken(t *testing.T) {
 	t.Setenv("LINGUASTACK_TELEGRAM_BOT_TOKEN", telegramtest.Token)
 	t.Setenv("LINGUASTACK_TELEGRAM_BOT_USERNAME", "other_bot")
 	t.Setenv("LINGUASTACK_TELEGRAM_API_URL", tg.URL())
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// The goroutine below cancels as soon as the bot reports it started; the timeout is only a
+	// ceiling against a hang. run() applies migrations first, which on a shared test database
+	// under `go test ./...` can take longer than 2 s, so the old 2 s ceiling made this test flaky.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var log syncBuffer
 	go func() {
