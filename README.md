@@ -172,4 +172,4 @@ including bugs found in smoke runs and how they were fixed, are recorded with da
 
 ## License
 
-No license has been chosen yet.
+[MIT](LICENSE).
