@@ -118,6 +118,73 @@ func TestExpiredLeaseReclaimable(t *testing.T) {
 	require.Equal(t, 2, reclaimed.Attempts, "падение worker-а — тоже попытка")
 }
 
+// crashOut имитирует worker-а, который захватывает задачу и падает, не
+// сохранив ни одного батча: аренда истекает, попытка потрачена.
+func crashOut(t *testing.T, gdb *gorm.DB, times int) {
+	t.Helper()
+	for i := range times {
+		task := claim(t, gdb, "crashing-worker", 3)
+		require.NotNil(t, task, "захват %d", i+1)
+		expire(t, gdb, task.ID)
+	}
+}
+
+func TestExpiredLeaseBeyondMaxAttemptsNotReclaimed(t *testing.T) {
+	// Дополнение §7: повторный захват с истёкшей арендой — тоже попытка, и
+	// задача, которая каждый раз роняет worker, не крутится бесконечно.
+	gdb := testdb.Committing(t, "queue")
+	enqueueFor(t, gdb, nil, 0) // max_attempts = 3
+	crashOut(t, gdb, 3)
+	require.Nil(t, claim(t, gdb, "w", 3), "попытки исчерпаны — задача больше не выдаётся")
+}
+
+func TestFailExhaustedFailsTaskAndProject(t *testing.T) {
+	gdb := testdb.Committing(t, "queue")
+	task := enqueueFor(t, gdb, nil, 0)
+	require.NoError(t, gdb.Model(&models.TranslationProject{}).Where("id = ?", task.ProjectID).
+		Update("status", models.ProjectRunning).Error)
+	crashOut(t, gdb, 3)
+
+	projects, err := queue.FailExhausted(t.Context(), gdb)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{task.ProjectID}, projects)
+
+	failed := reload(t, gdb, task.ID)
+	require.Equal(t, models.TaskFailed, failed.Status)
+	require.NotNil(t, failed.FinishedAt)
+	require.Nil(t, failed.LockedBy)
+	require.Nil(t, failed.LockedUntil)
+	require.Contains(t, failed.LastError, "попытки исчерпаны (3 из 3)")
+
+	var project models.TranslationProject
+	require.NoError(t, gdb.First(&project, "id = ?", task.ProjectID).Error)
+	require.Equal(t, models.ProjectFailed, project.Status)
+	require.Equal(t, failed.LastError, project.LastError)
+	require.NotNil(t, project.FinishedAt)
+
+	again, err := queue.FailExhausted(t.Context(), gdb)
+	require.NoError(t, err)
+	require.Empty(t, again, "снятая задача второй раз не снимается")
+}
+
+func TestFailExhaustedSparesLiveLeaseAndRemainingAttempts(t *testing.T) {
+	gdb := testdb.Committing(t, "queue")
+	// Попытки на исходе, но аренда действует: worker ещё работает.
+	busy := enqueueFor(t, gdb, nil, 0)
+	crashOut(t, gdb, 2)
+	require.Equal(t, busy.ID, claim(t, gdb, "live-worker", 3).ID)
+	// Аренда истекла, но попытки остались: задачу ещё можно перезахватить.
+	spare := enqueueFor(t, gdb, nil, 0)
+	require.Equal(t, spare.ID, claim(t, gdb, "crashing-worker", 3).ID)
+	expire(t, gdb, spare.ID)
+
+	projects, err := queue.FailExhausted(t.Context(), gdb)
+	require.NoError(t, err)
+	require.Empty(t, projects)
+	require.Equal(t, models.TaskRunning, reload(t, gdb, busy.ID).Status)
+	require.Equal(t, models.TaskRunning, reload(t, gdb, spare.ID).Status)
+}
+
 func TestPerUserLimit(t *testing.T) {
 	// ТЗ §7: один пользователь не занимает все ресурсы сервера.
 	gdb := testdb.Committing(t, "queue")

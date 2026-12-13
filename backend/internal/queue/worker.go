@@ -109,6 +109,12 @@ func (w *Worker) Run(ctx context.Context) error {
 
 // RunOnce выполняет одну задачу. false — задач нет.
 func (w *Worker) RunOnce(stop context.Context) (bool, error) {
+	if err := w.failExhausted(stop); err != nil {
+		if stop.Err() != nil {
+			return false, nil
+		}
+		return false, err
+	}
 	task, err := ClaimNext(stop, w.db, w.id, w.cfg.TaskLease, w.cfg.MaxTasksPerUser)
 	if err != nil {
 		if stop.Err() != nil {
@@ -206,6 +212,20 @@ func (w *Worker) settle(ctx context.Context, task *models.TranslationTask, statu
 		}
 		return w.failProject(ctx, task.ProjectID, err)
 	}
+}
+
+// failExhausted снимает задачи, на которых worker-ы падали max_attempts раз
+// подряд, и ставит уведомления об ошибке их проектов.
+func (w *Worker) failExhausted(ctx context.Context) error {
+	projects, err := FailExhausted(ctx, w.db)
+	if err != nil {
+		return err
+	}
+	for _, id := range projects {
+		slog.Error("worker: задача снята — worker падал на ней раз за разом без прогресса", "worker", w.id, "project", id)
+		w.notify("ошибка", notify.Failed(ctx, w.db, id))
+	}
+	return nil
 }
 
 func ignoreLeaseLost(err error) error {
