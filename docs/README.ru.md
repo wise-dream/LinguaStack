@@ -159,11 +159,11 @@ docker compose ps          # api и db — healthy
 ```
 
 Без сборки на сервере — образ из GitHub Container Registry. Его публикует
-workflow `release.yml` по тегу `v*`; **релизов пока не было, поэтому образа
-ещё нет** — до первого тега собирайте локально (`docker compose up -d --build`):
+workflow `release.yml` по тегу `v*`; версии и изменения — в
+[CHANGELOG.md](../CHANGELOG.md):
 
 ```bash
-echo 'LINGUASTACK_IMAGE=ghcr.io/wise-dream/linguastack:1.0.0' >> .env
+echo 'LINGUASTACK_IMAGE=ghcr.io/wise-dream/linguastack:0.1.0' >> .env
 docker compose pull && docker compose up -d
 ```
 

@@ -6,9 +6,10 @@ LinguaStack splits it into segments and translates them in the background with a
 (Ollama) or a cloud API, checking every answer. You can review and edit the result, then
 export it as a translated or bilingual book.
 
-**Status:** all seven stages of the [specification](PROJECT) are implemented. A beta instance
-runs on my own server. There are no tagged releases yet. The interface and the detailed
-operations guide are in Russian; this page is the English overview.
+**Status:** version 0.1.0 ([changelog](CHANGELOG.md)), with a Docker image on GHCR. All seven
+stages of the [specification](PROJECT) are implemented, and a beta instance runs on my own server.
+The interface and the detailed operations guide are in Russian; this page is the English
+overview.
 
 ## What it does
 
@@ -30,10 +31,11 @@ operations guide are in Russian; this page is the English overview.
 - **A job queue on PostgreSQL alone, with leases.** Workers claim tasks with
   `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED)`, keep them alive with a heartbeat, and
   lose them when they stop. A crashed worker's task is picked up by another worker once its lease
-  expires, and finished segments are never translated or billed twice. The same claim enforces a
-  per-user limit and a rule that the shared local Ollama runs one book at a time. SIGTERM
-  finishes the current batch and returns the task without spending a retry. There is a
-  [write-up of this design](https://github.com/wise-dream/wise-dream/blob/main/notes/linguastack-postgres-job-queue.md).
+  expires, and finished segments are never translated or billed twice. A task that keeps
+  crashing workers before saving anything fails after `max_attempts` tries instead of looping.
+  The same claim enforces a per-user limit and a rule that the shared local Ollama runs one book
+  at a time. SIGTERM finishes the current batch and returns the task without spending a retry.
+  There is a [write-up of this design](https://github.com/wise-dream/wise-dream/blob/main/notes/linguastack-postgres-job-queue.md).
   Code: [`queue/repository.go`](backend/internal/queue/repository.go),
   [`queue/worker.go`](backend/internal/queue/worker.go).
 - **Model output that can be checked by a machine.** Code, links and formulas are replaced with
@@ -88,6 +90,10 @@ docker compose up -d --build
 docker compose exec api /app/api -set-role you@example.com=admin
 ```
 
+To run the released image instead of building it, add
+`LINGUASTACK_IMAGE=ghcr.io/wise-dream/linguastack:0.1.0` to `.env` and run
+`docker compose pull && docker compose up -d`.
+
 `.env.example` keeps session cookies usable over plain HTTP for a local trial. Before exposing
 the app behind a TLS reverse proxy, set `LINGUASTACK_DB_PASSWORD` and remove
 `LINGUASTACK_SESSION_COOKIE_SECURE=false`.
@@ -126,7 +132,7 @@ With the default lease of 2 minutes, a worker was killed with `kill -9` in the m
 of 401 segments. A second worker took the task over **105–116 s later**. That is the lease time
 that was left plus at most 1.2 s. In each run the book finished 401/401, and every segment was
 saved exactly once. This was 3 runs on a shared 12-thread Xeon E-2276G (2026-12-10, commits
-`722f5d2` and `83ea0e5`), using the built-in fake provider. It checks the mechanism; it is not
+`722f5d2` and `2c01280`), using the built-in fake provider. It checks the mechanism; it is not
 a performance benchmark. To reproduce:
 [`scripts/bench-recovery.sh crash`](scripts/bench-recovery.sh). The same script also measures
 graceful handoff (`term`) and queue overhead (`throughput`).
@@ -134,12 +140,10 @@ graceful handoff (`term`) and queue overhead (`throughput`).
 ## Limitations
 
 - **The UI and the detailed docs are in Russian.**
-- **No releases yet.** `release.yml` publishes an image to GHCR on a `v*` tag, but no tag exists,
-  so build the image locally.
 - **Crash recovery waits for the lease** (2 minutes by default). Pause, cancel and model changes
   take effect between batches, which can take minutes on a CPU-only model.
-- **No limit on crash loops.** A task that crashes its worker every time is reclaimed
-  indefinitely: the attempt limit is only enforced when a worker reports a failure.
+- **Export jobs have no attempt limit.** An export that crashes its worker every time is
+  retried after each lease (the build timeout). Translation tasks do have this limit.
 - **Usage can be counted twice in one rare case.** A worker that lost its lease can still save
   the batch it was working on. The text stays correct (the first write wins), but token and
   cost counters can count that batch twice.
